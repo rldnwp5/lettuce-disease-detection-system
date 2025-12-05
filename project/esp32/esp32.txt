@@ -1,0 +1,155 @@
+#include WiFi.h
+#include ESPAsyncWebServer.h
+#include AsyncTCP.h
+
+ =====================[ Wi-Fi 설정 ]=====================
+const char ssid     = Pi_AP;       라즈베리파이 핫스팟 SSID
+const char password = 12345678;    라즈베리파이 핫스팟 비번
+
+ ESP32 고정 IP (라즈베리파이 10.42.0.1 이라고 가정)
+IPAddress local_IP(10, 42, 0, 17);
+IPAddress gateway(10, 42, 0, 1);
+IPAddress subnet(255, 255, 255, 0);
+IPAddress primaryDNS(8, 8, 8, 8);
+IPAddress secondaryDNS(8, 8, 4, 4);
+
+ =====================[ 모터 설정 ]=====================
+ TB6600 PUL+ - STEP_PIN, DIR+ - DIR_PIN, ENA+ 는 3.3V 고정
+const int DIR_PIN  = 14;
+const int STEP_PIN = 25;
+
+ 한 구간(섹션) 이동 시 필요한 스텝 수
+const int SECTION_STEPS  = 510;    1칸 = 510스텝
+const int MOTOR_SPEED_US = 700;    펄스 간격 (작을수록 빠름)
+
+ 현재 위치 (섹션 번호 0,1,2,3,4)
+int currentPos = 0;                부팅 시 원점(0번 위치)라고 가정
+
+AsyncWebServer server(80);
+
+ =====================[ 모터 함수 ]=====================
+void moveMotorRaw(bool forward, int steps) {
+  digitalWrite(DIR_PIN, forward  HIGH  LOW);
+  delay(5);
+
+  for (int i = 0; i  steps; i++) {
+    digitalWrite(STEP_PIN, HIGH);
+    delayMicroseconds(MOTOR_SPEED_US);
+    digitalWrite(STEP_PIN, LOW);
+    delayMicroseconds(MOTOR_SPEED_US);
+  }
+}
+
+ 절대 위치 이동 targetPos(0~4) 로 이동
+void moveToPosition(int targetPos) {
+  if (targetPos  0) targetPos = 0;
+  if (targetPos  4) targetPos = 4;
+
+  int deltaSection = targetPos - currentPos;      +면 정방향, -면 역방향
+  int steps = abs(deltaSection)  SECTION_STEPS;
+
+  if (steps == 0) {
+    Serial.printf([MOTOR] 이미 %d번 위치입니다.n, currentPos);
+    return;
+  }
+
+  bool forward = (deltaSection  0);
+  Serial.printf([MOTOR] %d번 - %d번 로 이동 (%s, %d steps)n,
+                currentPos, targetPos, forward  FORWARD  BACKWARD, steps);
+
+  moveMotorRaw(forward, steps);
+  currentPos = targetPos;
+}
+
+ =====================[ Wi-Fi 연결 함수 ]=====================
+void connectWiFiStable() {
+  Serial.println(n=== WiFi connect (STA, 10.42.0.17 고정 IP 시도) ===);
+
+   이전 저장된 설정연결 날리기
+  WiFi.disconnect(true, true);
+  delay(500);
+
+  WiFi.mode(WIFI_STA);
+
+   1) 우선 정적 IP 설정 시도
+  if (!WiFi.config(local_IP, gateway, subnet, primaryDNS, secondaryDNS)) {
+    Serial.println([WiFi] WiFi.config(Static IP) 실패 - DHCP로 진행);
+  } else {
+    Serial.println([WiFi] Static IP 설정 완료 (10.42.0.17));
+  }
+
+   2) 실제로 AP에 접속 시도
+  WiFi.begin(ssid, password);
+  Serial.printf([WiFi] AP(%s)에 연결 시도...n, ssid);
+
+  unsigned long start = millis();
+  const unsigned long timeoutMs = 10000;  최대 10초 대기
+
+  while (WiFi.status() != WL_CONNECTED && (millis() - start)  timeoutMs) {
+    delay(500);
+    Serial.print(.);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println(n[WiFi] 연결 성공!);
+    Serial.print([WiFi] IP 주소 );
+    Serial.println(WiFi.localIP());
+    WiFi.setAutoReconnect(true);
+    WiFi.persistent(false);
+  } else {
+    Serial.println(n[WiFi] 연결 실패... AP가 켜져있는지, SSID비번대역 확인 필요);
+  }
+}
+
+ =====================[ HTTP 엔드포인트 ]=====================
+void setupServer() {
+   move_topos=0~4  절대 위치 이동
+  server.on(move_to, HTTP_GET, [](AsyncWebServerRequest request){
+    if (!request-hasParam(pos)) {
+      request-send(400, textplain, Missing 'pos' parameter (0~4));
+      return;
+    }
+
+    int pos = request-getParam(pos)-value().toInt();
+    if (pos  0  pos  4) {
+      request-send(400, textplain, Invalid pos (0~4 allowed));
+      return;
+    }
+
+    Serial.printf([HTTP] move_topos=%dn, pos);
+    request-send(200, textplain, OK);
+
+     모터 이동
+    moveToPosition(pos);
+  });
+
+   health  단순 상태 확인
+  server.on(health, HTTP_GET, [](AsyncWebServerRequest request){
+    String msg = OK, currentPos= + String(currentPos) +
+                 , WiFi= + String(WiFi.status() == WL_CONNECTED  CONNECTED  DISCONNECTED);
+    request-send(200, textplain, msg);
+  });
+
+  server.begin();
+  Serial.println([HTTP] AsyncWebServer 시작);
+}
+
+ =====================[ SETUP  LOOP ]=====================
+void setup() {
+  Serial.begin(115200);
+  delay(500);
+
+  pinMode(STEP_PIN, OUTPUT);
+  pinMode(DIR_PIN, OUTPUT);
+  digitalWrite(STEP_PIN, LOW);
+  digitalWrite(DIR_PIN, LOW);
+
+  currentPos = 0;   부팅할 때 0번 위치에 있다고 가정
+
+  connectWiFiStable();
+  setupServer();
+}
+
+void loop() {
+   AsyncWebServer + WiFi 자동 재연결에 맡기고, loop는 비워둬도 됨
+}

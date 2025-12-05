@@ -1,0 +1,1967 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/material.dart';
+import 'package:intl/intl.dart';
+import 'package:json_annotation/json_annotation.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:timezone/data/latest.dart' as tz;
+import 'package:timezone/timezone.dart' as tz;
+import 'package:http/http.dart' as http;
+import 'package:workmanager/workmanager.dart';
+
+part 'main.g.dart'; // flutter pub run build_runner build 실행 필수 (코드 변경 시마다 실행)
+
+// ----------------------------------------------------------------------
+// 🚨 실제 서버 스캔 URL
+// ----------------------------------------------------------------------
+const String kServerScanUrl = 'http://10.42.0.1:5000/scan';
+const String kServerScanPositionBase = 'http://10.42.0.1:5000/scan_position';
+const String kScanTaskName = 'scanTask';
+
+// ----------------------------------------------------------------------
+// 0. 공통: 영어 → 한글 매핑 & 솔루션 매핑 (수동/예약 스캔 둘 다 사용)
+// ----------------------------------------------------------------------
+const Map<String, String> kDiseaseNameKo = {
+  "Lettuce_Healthy": "정상",
+  "Lettuce_Downy_Mildew": "노균병",
+  "Lettuce_Powdery_Mildew": "흰가루병",
+  "Lettuce_Gray_Mold": "잿빛곰팡이병",
+  "Healthy": "정상",
+  "Downy Mildew": "노균병",
+  "Powdery Mildew": "흰가루병",
+  "Gray Mold": "잿빛곰팡이병",
+  "No_Detection": "정상",
+};
+
+const Map<String, String> kSolutionKo = {
+  "Lettuce_Healthy":
+  "문제 없는 건강한 상추 상태입니다. 주기적인 관찰과 적절한 물주기, 통풍 관리만 유지해 주세요.",
+  "Lettuce_Downy_Mildew":
+  "1. 병든 잎은 초기에 제거하고, 재배 환경의 습도를 낮춥니다.\n2. 잎에 물이 직접 닿지 않도록 관수하세요.\n3. 상추 노균병 등록 약제를 7~10일 간격으로 살포합니다. (예: 디메토모르프)\n4. 온도 15~20℃, 습도 60% 이하 유지하세요",
+  "Lettuce_Powdery_Mildew":
+  "1. 통풍이 잘 되도록 주변 잎을 정리합니다.\n2. 감염된 잎은 즉시 제거합니다.\n3. 흰가루병 등록 약제를 5~7일 간격으로 살포합니다. (예: 마이크로뷰타닐)\n4. 온도 18~25℃, 습도 50~60% 유지하세요",
+  "Lettuce_Gray_Mold":
+  "1. 시설 내부 습도를 낮추고 충분히 환기합니다.\n2. 병든 부위를 즉시 제거해 전염을 차단합니다.\n3. 잿빛곰팡이병 등록 약제를 사용합니다.",
+  "Healthy":
+  "문제 없는 건강한 상추 상태입니다. 주기적인 관찰과 적절한 물주기, 통풍 관리만 유지해 주세요.",
+  "Downy Mildew":
+  "1. 병든 잎은 초기에 제거하고, 재배 환경의 습도를 낮춥니다.\n2. 잎에 물이 직접 닿지 않도록 관수하세요.\n3. 등록된 약제를 7~10일 간격으로 살포합니다. (예: 디메토모르프)\n4. 온도 15~20℃, 습도 60% 이하 유지하세요",
+  "Powdery Mildew":
+  "1. 통풍이 잘 되도록 주변 잎을 정리합니다.\n2. 감염된 잎은 즉시 제거합니다.\n3. 유황제 또는 등록 약제를 5~7일 간격으로 살포합니다. (예: 마이크로뷰타닐)\n4. 온도 18~25℃, 습도 50~60% 유지하세요",
+  "Gray Mold":
+  "1. 시설 내부의 습도를 낮추고 충분히 환기합니다.\n2. 병든 부위를 즉시 제거하여 전염을 차단합니다.\n3. 잿빛곰팡이병 등록 약제를 사용합니다.",
+  "No_Detection":
+  "문제 없는 건강한 상추 상태입니다. 주기적인 관찰과 적절한 물주기, 통풍 관리만 유지해 주세요.",
+};
+
+String convertDiseaseName(String engName) => kDiseaseNameKo[engName] ?? engName;
+
+String convertSolution(String engName, String? serverSolution) =>
+    kSolutionKo[engName] ?? (serverSolution ?? "");
+
+// ----------------------------------------------------------------------
+// 1. 알림 서비스 클래스 (백그라운드에서 사용)
+// ----------------------------------------------------------------------
+class NotificationService {
+  final FlutterLocalNotificationsPlugin flutterLocalNotificationsPlugin =
+  FlutterLocalNotificationsPlugin();
+
+  Future<void> init() async {
+    const AndroidInitializationSettings initializationSettingsAndroid =
+    AndroidInitializationSettings('@mipmap/ic_launcher');
+
+    const InitializationSettings initializationSettings =
+    InitializationSettings(
+      android: initializationSettingsAndroid,
+    );
+
+    await flutterLocalNotificationsPlugin.initialize(initializationSettings);
+  }
+
+  // 일일 알림 스케줄링 (기존 기능)
+  Future<void> scheduleDailyNotification(
+      int id, String title, TimeOfDay time) async {
+    final scheduledTime = _nextInstanceOfTime(time);
+
+    const AndroidNotificationDetails androidDetails =
+    AndroidNotificationDetails(
+      'daily_notification_channel_id',
+      'Daily Notifications',
+      channelDescription: 'Daily reminder for plant care',
+      importance: Importance.defaultImportance,
+      priority: Priority.defaultPriority,
+    );
+
+    await flutterLocalNotificationsPlugin.zonedSchedule(
+      id,
+      '🌱 예방 관리 알림',
+      title,
+      scheduledTime,
+      const NotificationDetails(android: androidDetails),
+      androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+      matchDateTimeComponents: DateTimeComponents.time,
+      uiLocalNotificationDateInterpretation:
+      UILocalNotificationDateInterpretation.absoluteTime,
+    );
+  }
+
+  tz.TZDateTime _nextInstanceOfTime(TimeOfDay time) {
+    final tz.TZDateTime now = tz.TZDateTime.now(tz.local);
+    tz.TZDateTime scheduledDate = tz.TZDateTime(
+      tz.local,
+      now.year,
+      now.month,
+      now.day,
+      time.hour,
+      time.minute,
+    );
+    if (scheduledDate.isBefore(now)) {
+      scheduledDate = scheduledDate.add(const Duration(days: 1));
+    }
+    return scheduledDate;
+  }
+
+  // 즉시 알림 (스캔 완료 알림)
+  Future<void> showNotification(String title, String body) async {
+    const AndroidNotificationDetails androidDetails =
+    AndroidNotificationDetails(
+      'scan_channel_id',
+      'Scan Notifications',
+      channelDescription: 'Notifications for background scan completion',
+      importance: Importance.max,
+      priority: Priority.high,
+      showWhen: false,
+    );
+
+    await flutterLocalNotificationsPlugin.show(
+      DateTime.now().millisecondsSinceEpoch % 100000,
+      title,
+      body,
+      const NotificationDetails(android: androidDetails),
+    );
+  }
+
+  Future<void> cancelNotification(int id) async {
+    await flutterLocalNotificationsPlugin.cancel(id);
+  }
+}
+
+// ----------------------------------------------------------------------
+// 2-A. 공통: 결과를 SharedPreferences에 앞에 추가해서 저장
+// ----------------------------------------------------------------------
+Future<void> _appendResultsToPrefsWithPrefs(
+    SharedPreferences prefs, List<AnalysisResult> newResults) async {
+  final resultsString = prefs.getString('analysis_results');
+  List<AnalysisResult> existing = [];
+
+  if (resultsString != null) {
+    try {
+      final List<dynamic> jsonList = jsonDecode(resultsString) as List<dynamic>;
+      existing = jsonList.map((e) {
+        final map = e as Map<String, dynamic>;
+        final dynamic rawAcc = map['accuracy'];
+        double? acc;
+        if (rawAcc is num) {
+          acc = rawAcc.toDouble();
+        } else {
+          acc = double.tryParse(rawAcc.toString());
+        }
+        return AnalysisResult(
+          id: map['id'] as int,
+          imageUrl: map['imageUrl'] as String,
+          diseaseName: map['diseaseName'] as String,
+          accuracy: acc,
+          solution: map['solution'] as String,
+          position: map['position'] as int? ?? 0,
+        );
+      }).toList();
+    } catch (_) {
+      existing = [];
+    }
+  }
+
+  final all = [...newResults, ...existing];
+  final encoded = jsonEncode(all.map((r) => r.toJson()).toList());
+  await prefs.setString('analysis_results', encoded);
+}
+
+// ----------------------------------------------------------------------
+// 2-B. 핵심 스캔 실행 로직 (Workmanager에서 호출됨 - 예약 스캔)
+// ----------------------------------------------------------------------
+Future<void> _executeScan({
+  required int position,
+  bool isForeground = false,
+}) async {
+  final notificationService = NotificationService();
+  final prefs = await SharedPreferences.getInstance();
+
+  if (!isForeground) {
+    // 백그라운드 실행 후 예약 정보 삭제
+    await prefs.remove('scheduled_scan_task_id');
+    await prefs.remove('scheduled_time_display');
+  }
+
+  try {
+    Uri uri;
+    if (position != 0) {
+      // 🔹 특정 위치 예약 스캔: /scan_position/<position>
+      uri = Uri.parse('$kServerScanPositionBase/$position');
+    } else {
+      // 🔹 전체 스캔: /scan
+      uri = Uri.parse(kServerScanUrl);
+    }
+
+    final resp = await http.get(uri).timeout(const Duration(seconds: 60));
+
+    if (resp.statusCode != 200) {
+      throw Exception("HTTP ${resp.statusCode}: ${resp.body}");
+    }
+
+    final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+    final status = decoded["status"] as String? ?? "unknown";
+
+    if (status != "success") {
+      throw Exception(decoded["message"] as String? ?? "서버 오류");
+    }
+
+    final List<dynamic> list = decoded["results"] as List<dynamic>? ?? [];
+
+    final String scanTarget = position == 0 ? '전체 위치' : '$position번 위치';
+    String alertBody;
+
+    final List<AnalysisResult> newResults = [];
+
+    if (list.isEmpty) {
+      alertBody = "감지된 결과 없음.";
+    } else {
+      if (position != 0) {
+        // 🔹 특정 위치 예약 스캔: 결과 리스트 안에서 0번만 사용 (서버가 1개만 보내도 됨)
+        int index = 0;
+        if (index >= list.length) index = list.length - 1;
+
+        final Map<String, dynamic> item = list[index] as Map<String, dynamic>;
+        final engName = item["diseaseName"] as String? ?? "";
+        final serverSolution = item["solution"] as String?;
+        final koName = convertDiseaseName(engName);
+        final koSolution = convertSolution(engName, serverSolution);
+
+        final dynamic rawAcc = item["accuracy"];
+        double? acc;
+        if (rawAcc is num) {
+          acc = rawAcc.toDouble();
+        } else {
+          acc = double.tryParse(rawAcc.toString());
+        }
+
+        final result = AnalysisResult(
+          id: item["id"] as int,
+          imageUrl: item["imageUrl"] as String,
+          diseaseName: koName,
+          accuracy: acc,
+          solution: koSolution,
+          position: position,
+        );
+        newResults.add(result);
+
+        alertBody = "진단 결과: $koName 1개 위치 분석 완료";
+      } else {
+        // 🔹 전체 스캔: 1번~N번 전부 기록
+        for (int i = 0; i < list.length; i++) {
+          final Map<String, dynamic> item = list[i] as Map<String, dynamic>;
+          final engName = item["diseaseName"] as String? ?? "";
+          final serverSolution = item["solution"] as String?;
+          final koName = convertDiseaseName(engName);
+          final koSolution = convertSolution(engName, serverSolution);
+
+          final dynamic rawAcc = item["accuracy"];
+          double? acc;
+          if (rawAcc is num) {
+            acc = rawAcc.toDouble();
+          } else {
+            acc = double.tryParse(rawAcc.toString());
+          }
+
+          final result = AnalysisResult(
+            id: item["id"] as int,
+            imageUrl: item["imageUrl"] as String,
+            diseaseName: koName,
+            accuracy: acc,
+            solution: koSolution,
+            position: i + 1,
+          );
+          newResults.add(result);
+        }
+
+        final firstItem = list.first as Map<String, dynamic>;
+        final koName =
+        convertDiseaseName(firstItem["diseaseName"] as String? ?? "");
+        alertBody = "진단 결과: $koName 등 ${list.length}개 위치 분석 완료";
+      }
+
+      // ✅ 예약 스캔 결과도 기록에 저장
+      if (newResults.isNotEmpty) {
+        await _appendResultsToPrefsWithPrefs(prefs, newResults);
+      }
+    }
+
+    await notificationService.showNotification(
+      "✅ 예약 스캔 완료 ($scanTarget)",
+      alertBody,
+    );
+  } on TimeoutException {
+    await notificationService.showNotification(
+      "❌ 예약 스캔 실패",
+      "요청 시간이 초과되었습니다.",
+    );
+  } catch (e) {
+    await notificationService.showNotification(
+      "❌ 예약 스캔 오류",
+      "요청에 실패했습니다: ${e.toString()}",
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 3. Workmanager 콜백 함수 (Top-Level)
+// ----------------------------------------------------------------------
+@pragma('vm:entry-point')
+void callbackDispatcher() {
+  Workmanager().executeTask((taskName, inputData) async {
+    // Workmanager 초기화 (백그라운드에서 다시 필요)
+    tz.initializeTimeZones();
+    tz.setLocalLocation(tz.getLocation('Asia/Seoul'));
+    await NotificationService().init();
+
+    if (taskName == kScanTaskName) {
+      final position = int.tryParse(inputData?['position'] ?? '0') ?? 0;
+      await _executeScan(position: position, isForeground: false);
+    }
+
+    return Future.value(true);
+  });
+}
+
+// ----------------------------------------------------------------------
+// 4. 데이터 모델 정의
+// ----------------------------------------------------------------------
+enum ConnectionStatus { connecting, connected, disconnected }
+
+@JsonSerializable()
+class AnalysisResult {
+  final int id;
+  final String imageUrl;
+  final String diseaseName;
+  final double? accuracy; // 데이터는 유지, 화면에는 안 보여줌
+  final String solution;
+
+  @JsonKey(defaultValue: 0)
+  final int position;
+
+  AnalysisResult({
+    required this.id,
+    required this.imageUrl,
+    required this.diseaseName,
+    required this.accuracy,
+    required this.solution,
+    required this.position,
+  });
+
+  factory AnalysisResult.fromJson(Map<String, dynamic> json) =>
+      _$AnalysisResultFromJson(json);
+
+  Map<String, dynamic> toJson() => _$AnalysisResultToJson(this);
+}
+
+@JsonSerializable()
+class TreatmentLog {
+  final String id;
+  final DateTime date;
+  final String action;
+  final String memo;
+
+  TreatmentLog({
+    required this.id,
+    required this.date,
+    required this.action,
+    required this.memo,
+  });
+
+  factory TreatmentLog.fromJson(Map<String, dynamic> json) =>
+      _$TreatmentLogFromJson(json);
+
+  Map<String, dynamic> toJson() => _$TreatmentLogToJson(this);
+}
+
+class TimeOfDayConverter implements JsonConverter<TimeOfDay, String> {
+  const TimeOfDayConverter();
+
+  @override
+  TimeOfDay fromJson(String json) {
+    final parts = json.split(':');
+    return TimeOfDay(
+      hour: int.parse(parts[0]),
+      minute: int.parse(parts[1]),
+    );
+  }
+
+  @override
+  String toJson(TimeOfDay time) =>
+      '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}';
+}
+
+@JsonSerializable()
+class CareReminder {
+  final int id;
+  String title;
+
+  @TimeOfDayConverter()
+  TimeOfDay time;
+
+  bool isActive;
+
+  CareReminder({
+    required this.id,
+    required this.title,
+    required this.time,
+    this.isActive = true,
+  });
+
+  factory CareReminder.fromJson(Map<String, dynamic> json) =>
+      _$CareReminderFromJson(json);
+
+  Map<String, dynamic> toJson() => _$CareReminderToJson(this);
+}
+
+class DiseaseInfo {
+  final String name;
+  final String imagePath;
+  final String environment;
+  final String description;
+  final String solution;
+  final String pesticides;
+  final List<String> symptoms;
+
+  const DiseaseInfo({
+    required this.name,
+    required this.imagePath,
+    required this.environment,
+    required this.description,
+    required this.solution,
+    required this.pesticides,
+    required this.symptoms,
+  });
+}
+
+// ----------------------------------------------------------------------
+// 5. Main 함수 및 앱 위젯
+// ----------------------------------------------------------------------
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  tz.initializeTimeZones();
+  tz.setLocalLocation(tz.getLocation('Asia/Seoul'));
+  await NotificationService().init();
+  await Workmanager().initialize(
+    callbackDispatcher,
+    isInDebugMode: true,
+  );
+  runApp(const MyApp());
+}
+
+class MyApp extends StatelessWidget {
+  const MyApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: '병충해 감지 시스템',
+      theme: ThemeData(
+        colorScheme: ColorScheme.fromSeed(seedColor: Colors.green),
+        useMaterial3: true,
+      ),
+      home: const MainPage(),
+    );
+  }
+}
+
+class MainPage extends StatefulWidget {
+  const MainPage({super.key});
+
+  @override
+  State<MainPage> createState() => _MainPageState();
+}
+
+class _MainPageState extends State<MainPage> {
+  int _selectedIndex = 0;
+
+  static const List<Widget> _widgetOptions = <Widget>[
+    HistoryPage(),
+    EncyclopediaPage(),
+    CareReminderPage(),
+  ];
+
+  void _onItemTapped(int index) => setState(() => _selectedIndex = index);
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      body: Center(child: _widgetOptions.elementAt(_selectedIndex)),
+      bottomNavigationBar: BottomNavigationBar(
+        items: const <BottomNavigationBarItem>[
+          BottomNavigationBarItem(
+            icon: Icon(Icons.camera_alt),
+            label: '진단',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.menu_book),
+            label: '백과사전',
+          ),
+          BottomNavigationBarItem(
+            icon: Icon(Icons.event_note),
+            label: '예방 관리',
+          ),
+        ],
+        currentIndex: _selectedIndex,
+        selectedItemColor: Colors.greenAccent,
+        onTap: _onItemTapped,
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 6. HistoryPage (진단 및 특정 위치 스캔)
+// ----------------------------------------------------------------------
+class HistoryPage extends StatefulWidget {
+  const HistoryPage({super.key});
+
+  @override
+  State<HistoryPage> createState() => _HistoryPageState();
+}
+
+class _HistoryPageState extends State<HistoryPage> {
+  ConnectionStatus _connectionStatus = ConnectionStatus.disconnected;
+  bool _isLoading = false;
+  List<AnalysisResult> _results = [];
+  String _errorMessage = "";
+  AnalysisResult? _latestResult;
+  bool _isScanning = false;
+
+  // 특정 스캔 위치 상태
+  String? _specificScanSelection = '1번 위치';
+  final List<String> _positionOptions = [
+    '1번 위치',
+    '2번 위치',
+    '3번 위치',
+    '4번 위치',
+  ];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadResults();
+  }
+
+  // HTTP로 /scan 또는 /scan_position/<pos> 호출 (전체/특정 위치 스캔)
+  Future<void> _runScan({int? position}) async {
+    if (_isScanning) return;
+
+    setState(() {
+      _isScanning = true;
+      _isLoading = true;
+      _errorMessage = "";
+      _connectionStatus = ConnectionStatus.connecting;
+    });
+
+    try {
+      Uri uri;
+      if (position != null) {
+        // 🔹 특정 위치 수동 스캔: /scan_position/<position>
+        uri = Uri.parse('$kServerScanPositionBase/$position');
+      } else {
+        // 🔹 전체 스캔: /scan
+        uri = Uri.parse(kServerScanUrl);
+      }
+
+      print('>>> [SCAN REQUEST] Sending request to: $uri');
+
+      final resp = await http.get(uri).timeout(const Duration(seconds: 60));
+
+      print(
+          '>>> [SCAN RESPONSE] Status: ${resp.statusCode}, Body Length: ${resp.body.length}');
+
+      if (resp.statusCode != 200) {
+        print('>>> [SERVER ERROR BODY] ${resp.body}');
+        throw Exception("HTTP ${resp.statusCode}: ${resp.body}");
+      }
+
+      final decoded = jsonDecode(resp.body) as Map<String, dynamic>;
+      final status = decoded["status"] as String? ?? "unknown";
+
+      if (status != "success") {
+        throw Exception(decoded["message"] as String? ?? "서버에서 오류가 발생했습니다.");
+      }
+
+      final List<dynamic> list = decoded["results"] as List<dynamic>? ?? [];
+
+      if (list.isEmpty) {
+        setState(() {
+          _connectionStatus = ConnectionStatus.connected;
+          _errorMessage = (position != null)
+              ? "$position번 위치 스캔 완료: 감지된 결과가 없습니다."
+              : "스캔은 완료되었지만 감지된 결과가 없습니다.";
+          _isLoading = false;
+        });
+        return;
+      }
+
+      final List<AnalysisResult> newResults = [];
+
+      if (position != null) {
+        // 🔹 특정 위치 수동 스캔: 서버가 1개만 보내도 리스트[0] 사용
+        int index = 0;
+        if (index >= list.length) index = list.length - 1;
+
+        final Map<String, dynamic> item = list[index] as Map<String, dynamic>;
+        final engName = item["diseaseName"] as String? ?? "";
+        final serverSolution = item["solution"] as String?;
+        final koName = convertDiseaseName(engName);
+        final koSolution = convertSolution(engName, serverSolution);
+
+        final dynamic rawAcc = item["accuracy"];
+        double? acc;
+        if (rawAcc is num) {
+          acc = rawAcc.toDouble();
+        } else {
+          acc = double.tryParse(rawAcc.toString());
+        }
+
+        final result = AnalysisResult(
+          id: item["id"] as int,
+          imageUrl: item["imageUrl"] as String,
+          diseaseName: koName,
+          accuracy: acc,
+          solution: koSolution,
+          position: position,
+        );
+        newResults.add(result);
+      } else {
+        // 🔹 전체 스캔: 1번~N번 전부 기록
+        for (int i = 0; i < list.length; i++) {
+          final Map<String, dynamic> item = list[i] as Map<String, dynamic>;
+          final engName = item["diseaseName"] as String? ?? "";
+          final serverSolution = item["solution"] as String?;
+          final koName = convertDiseaseName(engName);
+          final koSolution = convertSolution(engName, serverSolution);
+
+          final dynamic rawAcc = item["accuracy"];
+          double? acc;
+          if (rawAcc is num) {
+            acc = rawAcc.toDouble();
+          } else {
+            acc = double.tryParse(rawAcc.toString());
+          }
+
+          final result = AnalysisResult(
+            id: item["id"] as int,
+            imageUrl: item["imageUrl"] as String,
+            diseaseName: koName,
+            accuracy: acc,
+            solution: koSolution,
+            position: i + 1,
+          );
+          newResults.add(result);
+        }
+      }
+
+      setState(() {
+        if (newResults.isNotEmpty) {
+          _latestResult = newResults.first;
+        }
+        for (final r in newResults.reversed) {
+          _results.insert(0, r);
+        }
+        _connectionStatus = ConnectionStatus.connected;
+        _isLoading = false;
+        _errorMessage = "";
+      });
+
+      await _saveResults();
+
+      if (newResults.isNotEmpty) {
+        final alertTitle =
+        (position != null) ? "$position번 위치 진단 결과" : "새로운 전체 진단 결과!";
+        await NotificationService()
+            .showNotification(alertTitle, "${newResults.length}개 위치 분석 완료");
+      }
+    } on TimeoutException {
+      setState(() {
+        _errorMessage = "요청 시간이 초과되었습니다. (타임아웃)";
+        _connectionStatus = ConnectionStatus.disconnected;
+        _isLoading = false;
+      });
+    } catch (e) {
+      setState(() {
+        _errorMessage = "요청 실패: $e";
+        _connectionStatus = ConnectionStatus.disconnected;
+        _isLoading = false;
+      });
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isScanning = false;
+        });
+      }
+    }
+  }
+
+  void _startFullScan() async {
+    if (_isScanning) return;
+    await _runScan();
+  }
+
+  Future<void> _loadResults() async {
+    final prefs = await SharedPreferences.getInstance();
+    final resultsString = prefs.getString('analysis_results');
+    if (resultsString != null) {
+      final List<dynamic> jsonList = jsonDecode(resultsString) as List<dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _results = jsonList.map((e) {
+          final map = e as Map<String, dynamic>;
+          final dynamic rawAcc = map['accuracy'];
+          double? acc;
+          if (rawAcc is num) {
+            acc = rawAcc.toDouble();
+          } else {
+            acc = double.tryParse(rawAcc.toString());
+          }
+          return AnalysisResult(
+            id: map['id'] as int,
+            imageUrl: map['imageUrl'] as String,
+            diseaseName: map['diseaseName'] as String,
+            accuracy: acc,
+            solution: map['solution'] as String,
+            position: map['position'] as int? ?? 0,
+          );
+        }).toList();
+        if (_results.isNotEmpty) _latestResult = _results.first;
+      });
+    }
+  }
+
+  Future<void> _saveResults() async {
+    final prefs = await SharedPreferences.getInstance();
+    final resultsString =
+    jsonEncode(_results.map((r) => r.toJson()).toList());
+    await prefs.setString('analysis_results', resultsString);
+  }
+
+  void _deleteItem(int id) {
+    setState(() {
+      final removedItem =
+      _results.firstWhere((result) => result.id == id);
+      _results.remove(removedItem);
+      _saveResults();
+      if (_latestResult != null && _latestResult!.id == id) {
+        _latestResult = _results.isNotEmpty ? _results.first : null;
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("${removedItem.diseaseName} 기록이 삭제되었습니다.")),
+      );
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('진단 및 기록'),
+        actions: [ConnectionStatusWidget(status: _connectionStatus)],
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            // 1. 전체 스캔 버튼
+            ElevatedButton.icon(
+              onPressed: _isScanning ? null : _startFullScan,
+              icon: Icon(
+                _isScanning
+                    ? Icons.stop_circle_outlined
+                    : Icons.play_circle_outline,
+              ),
+              label: Text(
+                _isScanning ? "스캔 중..." : "자동 스캔 시작 (전체 위치)",
+              ),
+              style: ElevatedButton.styleFrom(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                textStyle: const TextStyle(fontSize: 18),
+                backgroundColor:
+                _isScanning ? Colors.redAccent : Colors.green,
+                foregroundColor: Colors.white,
+              ),
+            ),
+            const SizedBox(height: 30),
+
+            // 2. 특정 위치 스캔
+            const Text(
+              "📍 특정 위치만 스캔하기",
+              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 10),
+            Row(
+              children: [
+                Expanded(
+                  child: DropdownButtonFormField<String>(
+                    decoration: const InputDecoration(
+                      labelText: '위치 선택',
+                      border: OutlineInputBorder(),
+                      contentPadding:
+                      EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                    ),
+                    value: _specificScanSelection,
+                    items: _positionOptions
+                        .map(
+                          (String value) => DropdownMenuItem<String>(
+                        value: value,
+                        child: Text(value),
+                      ),
+                    )
+                        .toList(),
+                    onChanged: (String? newValue) {
+                      setState(() {
+                        _specificScanSelection = newValue;
+                      });
+                    },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                ElevatedButton(
+                  onPressed: _isScanning || _specificScanSelection == null
+                      ? null
+                      : () async {
+                    final selectedIndex =
+                    _positionOptions.indexOf(_specificScanSelection!);
+                    final position = selectedIndex + 1;
+                    await _runScan(position: position);
+                  },
+                  style: ElevatedButton.styleFrom(
+                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    backgroundColor: Colors.blueAccent,
+                    foregroundColor: Colors.white,
+                  ),
+                  child: const Text(
+                    '스캔 시작',
+                    style: TextStyle(fontSize: 16),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 20),
+
+            // 결과 표시
+            if (_isLoading)
+              const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(16.0),
+                  child: CircularProgressIndicator(),
+                ),
+              ),
+            if (_errorMessage.isNotEmpty)
+              Center(
+                child: Text(
+                  _errorMessage,
+                  style: const TextStyle(
+                    color: Colors.red,
+                    fontSize: 16,
+                  ),
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            if (_latestResult != null)
+              LatestResultCard(result: _latestResult!)
+            else if (!_isLoading)
+              const Center(
+                heightFactor: 5,
+                child: Text(
+                  "아직 진단 결과가 없습니다.",
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 16, color: Colors.grey),
+                ),
+              ),
+
+            if (_results.isNotEmpty) ...[
+              const Divider(height: 40),
+              const Padding(
+                padding: EdgeInsets.only(bottom: 12.0),
+                child: Text(
+                  "📖 이전 진단 기록 (옆으로 밀어서 삭제)",
+                  style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+                ),
+              ),
+              ListView.builder(
+                shrinkWrap: true,
+                physics: const NeverScrollableScrollPhysics(),
+                itemCount: _results.length,
+                itemBuilder: (context, index) {
+                  final result = _results[index];
+                  final bool isHealthy = result.diseaseName == "정상";
+                  final Color borderColor =
+                  isHealthy ? Colors.green : Colors.red;
+                  final Color subtitleColor =
+                  isHealthy ? Colors.green : Colors.red;
+
+                  return Dismissible(
+                    key: Key(result.id.toString()),
+                    direction: DismissDirection.endToStart,
+                    onDismissed: (direction) => _deleteItem(result.id),
+                    background: Container(
+                      color: Colors.red,
+                      padding: const EdgeInsets.symmetric(horizontal: 20),
+                      alignment: Alignment.centerRight,
+                      child: const Icon(
+                        Icons.delete_forever,
+                        color: Colors.white,
+                      ),
+                    ),
+                    child: Card(
+                      margin: const EdgeInsets.only(bottom: 12),
+                      shape: RoundedRectangleBorder(
+                        side: BorderSide(color: borderColor, width: 3),
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: ListTile(
+                        leading: ClipRRect(
+                          borderRadius: BorderRadius.circular(8.0),
+                          child: Image.network(
+                            result.imageUrl,
+                            width: 60,
+                            height: 60,
+                            fit: BoxFit.cover,
+                            errorBuilder: (context, error, stackTrace) {
+                              return const Icon(
+                                Icons.broken_image,
+                                size: 60,
+                                color: Colors.grey,
+                              );
+                            },
+                          ),
+                        ),
+                        title: Text(
+                          "촬영 위치 ${result.position}번",
+                          style: const TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                        subtitle: Text(
+                          result.diseaseName,
+                          style: TextStyle(
+                            color: subtitleColor,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        trailing: const Icon(Icons.arrow_forward_ios),
+                        onTap: () => Navigator.push(
+                          context,
+                          MaterialPageRoute(
+                            builder: (context) =>
+                                DetailPage(result: result),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 7. CareReminderPage (예약 관리 및 자동 스캔)
+// ----------------------------------------------------------------------
+class CareReminderPage extends StatefulWidget {
+  const CareReminderPage({super.key});
+
+  @override
+  State<CareReminderPage> createState() => _CareReminderPageState();
+}
+
+class _CareReminderPageState extends State<CareReminderPage> {
+  final List<CareReminder> _reminders = [];
+
+  String _scheduleScanPosition = '전체 위치 (1~4)';
+  final List<String> _scanOptions = [
+    '전체 위치 (1~4)',
+    '1번 위치',
+    '2번 위치',
+    '3번 위치',
+    '4번 위치',
+  ];
+
+  String? _scheduledScanTaskId;
+  String? _scheduledTimeDisplay;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadScheduledScanInfo();
+  }
+
+  Future<void> _loadScheduledScanInfo() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (!mounted) return;
+    setState(() {
+      _scheduledScanTaskId = prefs.getString('scheduled_scan_task_id');
+      _scheduledTimeDisplay = prefs.getString('scheduled_time_display');
+    });
+  }
+
+  Future<void> _saveScheduledScanInfo(
+      String? taskId,
+      String? timeDisplay,
+      ) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (taskId != null) {
+      await prefs.setString('scheduled_scan_task_id', taskId);
+      await prefs.setString('scheduled_time_display', timeDisplay ?? '');
+    } else {
+      await prefs.remove('scheduled_scan_task_id');
+      await prefs.remove('scheduled_time_display');
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _scheduledScanTaskId = taskId;
+      _scheduledTimeDisplay = timeDisplay;
+    });
+  }
+
+  Future<void> _scheduleOneTimeScan(
+      Duration initialDelay,
+      int position,
+      String description,
+      ) async {
+    if (initialDelay.inMinutes < 1 || initialDelay.inHours > 24) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text("예약은 최소 1분, 최대 24시간 이내로 설정해야 합니다."),
+        ),
+      );
+      return;
+    }
+
+    if (_scheduledScanTaskId != null) {
+      await _cancelScheduledScan(silent: true);
+    }
+
+    final taskId = 'oneTimeScan_${DateTime.now().millisecondsSinceEpoch}';
+    final scheduledTime = DateTime.now().add(initialDelay);
+    final timeDisplay =
+        "${DateFormat('MM월 dd일 HH:mm').format(scheduledTime)} ($description)";
+
+    try {
+      await Workmanager().registerOneOffTask(
+        taskId,
+        kScanTaskName,
+        initialDelay: initialDelay,
+        inputData: {'position': position.toString()},
+        existingWorkPolicy: ExistingWorkPolicy.replace,
+      );
+
+      await _saveScheduledScanInfo(taskId, timeDisplay);
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            "$description 예약 완료: "
+                "${DateFormat('HH시 mm분').format(scheduledTime)}에 실행 예정",
+          ),
+        ),
+      );
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text("스캔 예약 실패: ${e.toString()}")),
+      );
+      await _saveScheduledScanInfo(null, null);
+    }
+  }
+
+  Future<void> _cancelScheduledScan({bool silent = false}) async {
+    if (_scheduledScanTaskId != null) {
+      await Workmanager().cancelByUniqueName(_scheduledScanTaskId!);
+      await _saveScheduledScanInfo(null, null);
+      if (!silent) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text("예약된 자동 스캔이 취소되었습니다.")),
+        );
+      }
+    }
+  }
+
+  void _showScheduleScanDialog() {
+    final hourController = TextEditingController(text: '0');
+    final minuteController = TextEditingController(text: '30');
+
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('임의 시간 자동 스캔 예약'),
+        content: StatefulBuilder(
+          builder: (BuildContext context, StateSetter setStateDialog) {
+            return Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  '현재 시점으로부터 몇 시간/분 뒤에 스캔하시겠습니까?\n'
+                      '(1분 이상, 24시간 이내)',
+                ),
+                const SizedBox(height: 15),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: hourController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '시간',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8.0),
+                      child: Text('시간'),
+                    ),
+                    Expanded(
+                      child: TextField(
+                        controller: minuteController,
+                        keyboardType: TextInputType.number,
+                        decoration: const InputDecoration(
+                          labelText: '분',
+                          border: OutlineInputBorder(),
+                        ),
+                      ),
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(horizontal: 8.0),
+                      child: Text('분 뒤'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+                DropdownButtonFormField<String>(
+                  decoration: const InputDecoration(
+                    labelText: '스캔할 위치 선택',
+                    border: OutlineInputBorder(),
+                    contentPadding:
+                    EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  ),
+                  value: _scheduleScanPosition,
+                  items: _scanOptions
+                      .map(
+                        (String value) => DropdownMenuItem<String>(
+                      value: value,
+                      child: Text(value),
+                    ),
+                  )
+                      .toList(),
+                  onChanged: (String? newValue) {
+                    setStateDialog(() {
+                      _scheduleScanPosition = newValue ?? _scanOptions.first;
+                    });
+                  },
+                ),
+              ],
+            );
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('취소'),
+          ),
+          ElevatedButton(
+            onPressed: () {
+              Navigator.pop(context);
+
+              final inputHours = int.tryParse(hourController.text) ?? 0;
+              final inputMinutes = int.tryParse(minuteController.text) ?? 0;
+              final initialDelay = Duration(
+                hours: inputHours,
+                minutes: inputMinutes,
+              );
+
+              int position = 0;
+              if (_scheduleScanPosition != _scanOptions.first) {
+                position = _scanOptions.indexOf(_scheduleScanPosition);
+              }
+
+              final description =
+              position == 0 ? '전체 스캔' : '${position}번 위치 스캔';
+
+              _scheduleOneTimeScan(initialDelay, position, description);
+            },
+            child: const Text('예약 시작'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showAddReminderDialog() {
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text("반복 알림 기능은 아직 구현되지 않았습니다.")),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('예방 관리 및 자동 스캔')),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              "🤖 자동 스캔 예약",
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+            ),
+            const Divider(),
+            if (_scheduledScanTaskId != null)
+              Card(
+                color: Colors.lightBlue.shade50,
+                child: ListTile(
+                  title: const Text(
+                    "자동 스캔 예약됨",
+                    style: TextStyle(fontWeight: FontWeight.bold),
+                  ),
+                  subtitle: Text(_scheduledTimeDisplay ?? "예약 정보 없음"),
+                  trailing: TextButton(
+                    onPressed: _cancelScheduledScan,
+                    child: const Text(
+                      "예약 취소",
+                      style: TextStyle(color: Colors.red),
+                    ),
+                  ),
+                ),
+              )
+            else
+              Column(
+                children: [
+                  ElevatedButton.icon(
+                    onPressed: _showScheduleScanDialog,
+                    icon: const Icon(Icons.alarm_add, color: Colors.white),
+                    label: const Text(
+                      "임의 시간/위치 예약 스캔 시작",
+                      style: TextStyle(fontSize: 16),
+                    ),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: Colors.blueAccent,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 15),
+                    ),
+                  ),
+                  const SizedBox(height: 10),
+                  const Text(
+                    '1분~24시간 이내의 원하는 시간과 위치를 설정하세요.',
+                    style: TextStyle(color: Colors.grey),
+                  ),
+                ],
+              ),
+            const SizedBox(height: 30),
+            const Text(
+              "🔔 반복 관리 알림 (매일)",
+              style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold),
+            ),
+            const Divider(),
+            const Center(
+              child: Text('여기는 기존 반복 알림 목록이 표시되는 영역입니다.'),
+            ),
+          ],
+        ),
+      ),
+      floatingActionButton: FloatingActionButton(
+        onPressed: _showAddReminderDialog,
+        child: const Icon(Icons.add),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 8. 백과사전 페이지
+// ----------------------------------------------------------------------
+class EncyclopediaPage extends StatefulWidget {
+  const EncyclopediaPage({super.key});
+
+  @override
+  State<EncyclopediaPage> createState() => _EncyclopediaPageState();
+}
+
+class _EncyclopediaPageState extends State<EncyclopediaPage> {
+  final List<DiseaseInfo> _allDiseases = const [
+    DiseaseInfo(
+      name: "정상",
+      imagePath: "assets/images/정상상추.png",
+      environment: "통풍이 잘되고 적절한 햇빛과 수분이 공급되는 건강한 환경입니다.",
+      description: "잎과 줄기가 생생하고 고유의 녹색을 띠고 있습니다.",
+      solution: "주기적으로 식물 상태를 관찰하고, 통풍 관리를 해주세요.",
+      pesticides: "해당 없음.",
+      symptoms: ["건강", "문제 없음"],
+    ),
+    DiseaseInfo(
+      name: "노균병",
+      imagePath: "assets/images/노균병.jpg",
+      environment: "비가 자주 오고 습도가 높은 서늘한 날씨에 주로 발생합니다.",
+      description:
+      "잎에 연한 노란색의 다각형 반점이 생기고, 잎 뒷면에는 회색 곰팡이가 보입니다.",
+      solution: "병든 잎은 제거하고 습도를 낮춥니다. 등록 약제를 살포하세요.",
+      pesticides: "디메토모르프, 만코제브 등",
+      symptoms: ["노란 반점", "다각형 반점", "회색 곰팡이"],
+    ),
+    DiseaseInfo(
+      name: "흰가루병",
+      imagePath: "assets/images/흰가루병.jpg",
+      environment: "건조하고 일교차가 클 때, 질소 비료 과다 사용 시 발생합니다.",
+      description: "잎과 줄기에 밀가루 같은 흰색 가루가 덮입니다.",
+      solution: "감염된 잎을 제거하고 난황유나 전문 약제를 살포하세요.",
+      pesticides: "마이클로뷰타닐, 페나리몰 등",
+      symptoms: ["흰가루", "밀가루"],
+    ),
+    DiseaseInfo(
+      name: "잿빛곰팡이병",
+      imagePath: "assets/images/gray_mold.jpg",
+      environment: "저온 다습하고 환기가 불량할 때 발생합니다.",
+      description: "잎이나 줄기가 물러 썩으며 잿빛 곰팡이가 핍니다.",
+      solution: "환기를 철저히 하고 병든 부위를 제거하세요.",
+      pesticides: "플루디옥소닐, 보스칼리드 등",
+      symptoms: ["잿빛 곰팡이", "물러짐", "썩음"],
+    ),
+  ];
+
+  List<DiseaseInfo> _filteredDiseases = [];
+  final TextEditingController _searchController = TextEditingController();
+
+  @override
+  void initState() {
+    super.initState();
+    _filteredDiseases = _allDiseases;
+    _searchController.addListener(_filterDiseases);
+  }
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  void _filterDiseases() {
+    final query = _searchController.text.toLowerCase();
+    setState(() {
+      _filteredDiseases = _allDiseases.where((d) {
+        final nameMatch = d.name.toLowerCase().contains(query);
+        final symptomMatch =
+        d.symptoms.any((s) => s.toLowerCase().contains(query));
+        return nameMatch || symptomMatch;
+      }).toList();
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('병충해 백과')),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(16.0),
+            child: TextField(
+              controller: _searchController,
+              decoration: InputDecoration(
+                labelText: '이름 또는 증상 검색',
+                prefixIcon: const Icon(Icons.search),
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12.0),
+                ),
+                suffixIcon: _searchController.text.isNotEmpty
+                    ? IconButton(
+                  icon: const Icon(Icons.clear),
+                  onPressed: () => _searchController.clear(),
+                )
+                    : null,
+              ),
+            ),
+          ),
+          Expanded(
+            child: _filteredDiseases.isEmpty
+                ? const Center(
+              child: Text("검색 결과가 없습니다."),
+            )
+                : ListView.builder(
+              itemCount: _filteredDiseases.length,
+              itemBuilder: (context, index) {
+                final disease = _filteredDiseases[index];
+                return Card(
+                  margin: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 8,
+                  ),
+                  child: ListTile(
+                    contentPadding: const EdgeInsets.all(12.0),
+                    leading: ClipRRect(
+                      borderRadius: BorderRadius.circular(8.0),
+                      child: Image.asset(
+                        disease.imagePath,
+                        width: 70,
+                        height: 70,
+                        fit: BoxFit.cover,
+                        errorBuilder: (context, error, stackTrace) {
+                          return const Icon(
+                            Icons.image_not_supported,
+                            size: 70,
+                          );
+                        },
+                      ),
+                    ),
+                    title: Text(
+                      disease.name,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.bold,
+                        fontSize: 16,
+                      ),
+                    ),
+                    subtitle: Text(
+                      disease.description,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: const Icon(Icons.arrow_forward_ios),
+                    onTap: () => Navigator.push(
+                      context,
+                      MaterialPageRoute(
+                        builder: (context) =>
+                            EncyclopediaDetailPage(disease: disease),
+                      ),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class EncyclopediaDetailPage extends StatelessWidget {
+  final DiseaseInfo disease;
+
+  const EncyclopediaDetailPage({super.key, required this.disease});
+
+  @override
+  Widget build(BuildContext context) {
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: Text(disease.name),
+          bottom: const TabBar(
+            tabs: <Widget>[
+              Tab(text: "병해충 정보"),
+              Tab(text: "농약 정보"),
+            ],
+          ),
+        ),
+        body: TabBarView(
+          children: <Widget>[
+            _buildInfoTab(context, disease),
+            _buildPesticideTab(context, disease),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildInfoTab(BuildContext context, DiseaseInfo disease) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          ClipRRect(
+            borderRadius: BorderRadius.circular(12.0),
+            child: Image.asset(
+              disease.imagePath,
+              width: double.infinity,
+              height: 250,
+              fit: BoxFit.cover,
+            ),
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            "🌱 발생 환경",
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            disease.environment,
+            style: const TextStyle(
+              fontSize: 16,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            "🔍 증상 설명",
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Text(
+            disease.description,
+            style: const TextStyle(
+              fontSize: 16,
+              height: 1.5,
+            ),
+          ),
+          const SizedBox(height: 24),
+          const Text(
+            "✅ 방제 방법",
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12.0),
+            decoration: BoxDecoration(
+              color: Colors.grey[100],
+              borderRadius: BorderRadius.circular(8.0),
+            ),
+            child: Text(
+              disease.solution,
+              style: const TextStyle(
+                fontSize: 16,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPesticideTab(BuildContext context, DiseaseInfo disease) {
+    return SingleChildScrollView(
+      padding: const EdgeInsets.all(16.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            "💊 추천 농약",
+            style: TextStyle(
+              fontSize: 22,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Container(
+            width: double.infinity,
+            padding: const EdgeInsets.all(12.0),
+            decoration: BoxDecoration(
+              color: Colors.blue[50],
+              borderRadius: BorderRadius.circular(8.0),
+            ),
+            child: Text(
+              disease.pesticides,
+              style: const TextStyle(
+                fontSize: 16,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 9. 최신 결과 카드 (정확도 표시 제거)
+// ----------------------------------------------------------------------
+class LatestResultCard extends StatelessWidget {
+  final AnalysisResult result;
+
+  const LatestResultCard({super.key, required this.result});
+
+  @override
+  Widget build(BuildContext context) {
+    final bool isHealthy = result.diseaseName == "정상";
+    final Color borderColor = isHealthy ? Colors.green : Colors.red;
+
+    return Card(
+      elevation: 4.0,
+      margin: const EdgeInsets.only(bottom: 24.0),
+      shape: RoundedRectangleBorder(
+        side: BorderSide(color: borderColor, width: 3),
+        borderRadius: BorderRadius.circular(12.0),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Padding(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              "🔍 최신 분석 결과",
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.bold,
+                color: Colors.deepPurple,
+              ),
+            ),
+            const SizedBox(height: 16),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12.0),
+              child: Image.network(
+                result.imageUrl,
+                width: double.infinity,
+                height: 200,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) {
+                  return Container(
+                    height: 200,
+                    color: Colors.grey[300],
+                    child: const Center(
+                      child: Icon(
+                        Icons.broken_image,
+                        size: 50,
+                        color: Colors.red,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 16),
+            Text(
+              result.diseaseName,
+              style: TextStyle(
+                fontSize: 24,
+                fontWeight: FontWeight.bold,
+                color: isHealthy ? Colors.green : Colors.red,
+              ),
+            ),
+            const SizedBox(height: 16),
+            const Divider(),
+            const SizedBox(height: 8),
+            const Text(
+              "✅ 해결 방안",
+              style: TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              result.solution,
+              style: const TextStyle(
+                fontSize: 16,
+                height: 1.5,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 10. 연결 상태 위젯
+// ----------------------------------------------------------------------
+class ConnectionStatusWidget extends StatelessWidget {
+  final ConnectionStatus status;
+
+  const ConnectionStatusWidget({super.key, required this.status});
+
+  @override
+  Widget build(BuildContext context) {
+    IconData icon;
+    Color color;
+    String text;
+
+    switch (status) {
+      case ConnectionStatus.connected:
+        icon = Icons.check_circle;
+        color = Colors.green;
+        text = '연결됨';
+        break;
+      case ConnectionStatus.connecting:
+        icon = Icons.sync;
+        color = Colors.orange;
+        text = '연결 중...';
+        break;
+      case ConnectionStatus.disconnected:
+        icon = Icons.error;
+        color = Colors.red;
+        text = '연결 끊김';
+        break;
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(right: 12.0),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: color, size: 20),
+          const SizedBox(width: 8),
+          Text(
+            text,
+            style: const TextStyle(
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+// ----------------------------------------------------------------------
+// 11. 상세 페이지 (방제/치료 일지) - 정확도 표시 제거
+// ----------------------------------------------------------------------
+class DetailPage extends StatefulWidget {
+  final AnalysisResult result;
+
+  const DetailPage({super.key, required this.result});
+
+  @override
+  State<DetailPage> createState() => _DetailPageState();
+}
+
+class _DetailPageState extends State<DetailPage> {
+  List<TreatmentLog> _logs = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _loadLogs();
+  }
+
+  Future<void> _loadLogs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final logString = prefs.getString('logs_${widget.result.id}');
+    if (logString != null) {
+      final List<dynamic> jsonList = jsonDecode(logString) as List<dynamic>;
+      if (!mounted) return;
+      setState(() {
+        _logs = jsonList
+            .map(
+              (e) => TreatmentLog.fromJson(e as Map<String, dynamic>),
+        )
+            .toList();
+        _logs.sort((a, b) => b.date.compareTo(a.date));
+      });
+    }
+  }
+
+  Future<void> _saveLogs() async {
+    final prefs = await SharedPreferences.getInstance();
+    final logString = jsonEncode(_logs.map((log) => log.toJson()).toList());
+    await prefs.setString('logs_${widget.result.id}', logString);
+  }
+
+  void _addLog(TreatmentLog log) {
+    setState(() {
+      _logs.add(log);
+      _logs.sort((a, b) => b.date.compareTo(a.date));
+    });
+    _saveLogs();
+  }
+
+  void _showAddLogDialog() {
+    final actionController = TextEditingController();
+    final memoController = TextEditingController();
+
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('방제/치료 일지 추가'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextField(
+              controller: actionController,
+              decoration: const InputDecoration(
+                labelText: '어떤 조치를 했나요? (예: 농약 살포)',
+              ),
+            ),
+            TextField(
+              controller: memoController,
+              decoration: const InputDecoration(
+                labelText: '메모 (선택)',
+              ),
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('취소'),
+          ),
+          TextButton(
+            onPressed: () {
+              if (actionController.text.isNotEmpty) {
+                final newLog = TreatmentLog(
+                  id: DateTime.now().millisecondsSinceEpoch.toString(),
+                  date: DateTime.now(),
+                  action: actionController.text,
+                  memo: memoController.text,
+                );
+                _addLog(newLog);
+                Navigator.pop(context);
+              }
+            },
+            child: const Text('저장'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.result.diseaseName)),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(16.0),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(12.0),
+              child: Image.network(
+                widget.result.imageUrl,
+                width: double.infinity,
+                height: 250,
+                fit: BoxFit.cover,
+                errorBuilder: (context, error, stackTrace) {
+                  return Container(
+                    height: 250,
+                    color: Colors.grey[300],
+                    child: const Center(
+                      child: Icon(Icons.broken_image),
+                    ),
+                  );
+                },
+              ),
+            ),
+            const SizedBox(height: 24),
+            Text(
+              widget.result.diseaseName,
+              style: const TextStyle(
+                fontSize: 26,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 24),
+            const Divider(),
+            const SizedBox(height: 16),
+            const Text(
+              "✅ 해결 방안",
+              style: TextStyle(
+                fontSize: 22,
+                fontWeight: FontWeight.bold,
+              ),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12.0),
+              decoration: BoxDecoration(
+                color: Colors.grey[100],
+                borderRadius: BorderRadius.circular(8.0),
+              ),
+              child: Text(
+                widget.result.solution,
+                style: const TextStyle(
+                  fontSize: 16,
+                  height: 1.5,
+                ),
+              ),
+            ),
+            const SizedBox(height: 24),
+            const Divider(),
+            const SizedBox(height: 16),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+              children: [
+                const Text(
+                  "✍️ 방제/치료 일지",
+                  style: TextStyle(
+                    fontSize: 22,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(
+                    Icons.add_circle,
+                    color: Colors.green,
+                    size: 30,
+                  ),
+                  onPressed: _showAddLogDialog,
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            _logs.isEmpty
+                ? const Center(
+              child: Padding(
+                padding: EdgeInsets.all(16.0),
+                child: Text(
+                  '아직 기록이 없습니다.\n오른쪽 + 버튼을 눌러 추가해보세요.',
+                  textAlign: TextAlign.center,
+                ),
+              ),
+            )
+                : ListView.builder(
+              shrinkWrap: true,
+              physics: const NeverScrollableScrollPhysics(),
+              itemCount: _logs.length,
+              itemBuilder: (context, index) {
+                final log = _logs[index];
+                return Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: ListTile(
+                    title: Text(log.action),
+                    subtitle:
+                    log.memo.isNotEmpty ? Text(log.memo) : null,
+                    trailing: Text(
+                      DateFormat('yyyy/MM/dd').format(log.date),
+                    ),
+                  ),
+                );
+              },
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

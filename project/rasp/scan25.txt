@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+scan00.py
+YOLOv8 + 라즈베리파이 카메라(rpicam-still) + ESP32(절대 위치 이동) + Flask HTTP 연동
+
+- GET /scan
+    1번~4번 위치를 순서대로 이동해서 촬영 + YOLO 분석
+    끝나면 pos=0(원점)으로 복귀
+
+- GET /scan_position/<pos>
+    지정 위치(pos=1~4)만 이동해서 촬영 + YOLO 분석
+    끝나면 pos=0(원점)으로 복귀
+
+- GET /images/<filename>
+    저장된 이미지 파일 제공 (앱에서 imageUrl로 사용)
+
+- GET /health
+    서버 상태 확인용 (단순 "OK")
+"""
+
+from flask import Flask, jsonify, send_from_directory
+import time
+import requests
+import subprocess
+import os
+from ultralytics import YOLO
+import cv2
+import numpy as np
+
+# =======================================================
+# 0. CONFIGURATION
+# =======================================================
+
+# 라즈베리파이 AP IP (핫스팟 IP)
+PI_AP_IP = "10.42.0.1"
+
+# Flask 서버 포트 (앱에서 http://10.42.0.1:5000/scan 등으로 접근)
+WS_PORT = 5000
+
+# ESP32 IP (절대 위치 이동용 /move_to?pos=0~4)
+ESP_IP = "10.42.0.17"
+ESP_BASE_URL = f"http://{ESP_IP}"
+
+# YOLO 모델 파일
+YOLO_MODEL_PATH = "best.pt"
+
+# 촬영할 위치 개수 (전체 스캔용)
+NUM_POSITIONS = 4
+
+# ESP 이동 후 대기 시간(초) – 모터가 멈추고 진동 가라앉을 시간
+STEP_DELAY_SEC = 2.0
+
+# YOLO 내부 confidence threshold
+# → 모델이 전체적으로 신뢰도가 낮으니까 0.01로 낮게 둠 (scan16과 동일)
+CONF_THRESHOLD = 0.01
+
+# data.yaml 기준 원본 클래스 이름(영어) → 앱에서 쓰는 라벨(영어)
+# data.yaml 예:
+#   0: healthy
+#   1: downy_mildew
+#   2: gray_mold
+#   3: powdery_mildew
+RAW_TO_LABEL = {
+    "healthy": "Healthy",
+    "downy_mildew": "Downy Mildew",
+    "gray_mold": "Gray Mold",
+    "powdery_mildew": "Powdery Mildew",
+}
+
+# 병(질병) 클래스만 모아둔 집합
+DISEASE_RAW_SET = {"downy_mildew", "gray_mold", "powdery_mildew"}
+
+# 박스 색상 (B, G, R) – 여기선 모두 같은 색 써도 되고, 병별로 달라도 됨
+BOX_COLOR = (0, 255, 0)  # 초록색
+BOX_THICKNESS = 2
+
+# =======================================================
+# 1. LOAD YOLO MODEL
+# =======================================================
+
+try:
+    model = YOLO(YOLO_MODEL_PATH)
+    print(f"[AI] YOLO model loaded: {len(model.names)} classes.")
+except Exception as e:
+    print(f"[FATAL] Failed to load YOLO model: {e}")
+    model = None
+
+# =======================================================
+# 2. SOLUTION TEXT (서버에서 보내는 기본 영문 솔루션)
+#   → 앱에서는 병 이름 기준으로 한글 솔루션을 따로 매핑해서 사용
+# =======================================================
+
+
+def get_solution(label: str) -> str:
+    """
+    label 예:
+      - "Healthy"
+      - "Downy Mildew"
+      - "Gray Mold"
+      - "Powdery Mildew"
+    """
+    if label == "Healthy":
+        return (
+            "The lettuce appears healthy. Keep monitoring, "
+            "watering properly, and maintaining good ventilation."
+        )
+
+    if label == "Downy Mildew":
+        return (
+            "1) Remove infected leaves early. "
+            "2) Reduce humidity and avoid wetting the leaves. "
+            "3) Apply a registered fungicide at 7–10 day intervals."
+        )
+
+    if label == "Powdery Mildew":
+        return (
+            "1) Improve ventilation and avoid dense planting. "
+            "2) Remove infected leaves. "
+            "3) Use sulfur-based or registered fungicide every 5–7 days."
+        )
+
+    if label == "Gray Mold":
+        return (
+            "1) Reduce humidity and ventilate sufficiently. "
+            "2) Remove infected tissue immediately. "
+            "3) Use a registered fungicide for gray mold."
+        )
+
+    # 혹시 모르는 경우
+    return "Please check the plant condition directly and take appropriate action."
+
+
+# =======================================================
+# 3. CAMERA CAPTURE (rpicam-still 사용)
+# =======================================================
+
+
+def capture_image(save_path: str) -> None:
+    """
+    rpicam-still로 1024x768 해상도 촬영 후 파일로 저장.
+    저장이 제대로 될 때까지 최대 3초까지 대기.
+    """
+
+    # 이전 파일 있으면 삭제
+    if os.path.exists(save_path):
+        try:
+            os.remove(save_path)
+        except OSError:
+            pass
+
+    cmd = [
+        "rpicam-still",
+        "-n",           # 미리보기 비활성화
+        "-t", "1000",   # 1초 대기 후 촬영
+        "--width", "1024",
+        "--height", "768",
+        "-o", save_path,
+    ]
+
+    print(f"[CAM] Running: {' '.join(cmd)}")
+    subprocess.run(cmd, check=True)
+
+    # 저장 안정화 대기
+    time.sleep(0.3)
+    start = time.time()
+    while True:
+        exists = os.path.exists(save_path)
+        size_ok = exists and os.path.getsize(save_path) > 5000  # 5KB 이상이면 정상으로 간주
+        if exists and size_ok:
+            break
+        if time.time() - start > 3.0:
+            raise RuntimeError(f"Image not saved correctly: {save_path}")
+        time.sleep(0.05)
+
+    print(f"[CAM] Saved {save_path} ({os.path.getsize(save_path)} bytes)")
+
+
+# =======================================================
+# 4. YOLO DETECTION
+# =======================================================
+
+
+def run_yolo_detection(image_path: str) -> dict:
+    if model is None:
+        raise RuntimeError("YOLO model not initialized.")
+
+    results = model.predict(
+        source=image_path,
+        conf=CONF_THRESHOLD,
+        verbose=False,
+    )[0]
+
+    detections = []
+
+    if results.boxes is not None and len(results.boxes) > 0:
+        for box in results.boxes:
+            cls_id = int(box.cls.item())
+            conf = float(box.conf.item())
+            raw_name = model.names.get(cls_id, f"class_{cls_id}")
+            raw_name = str(raw_name)  # 'healthy', 'gray_mold', ...
+
+            label = RAW_TO_LABEL.get(raw_name, raw_name)
+
+            detections.append(
+                {
+                    "class_id": cls_id,
+                    "raw_name": raw_name,
+                    "class_name": label,
+                    "confidence": conf,
+                    "bbox": box.xyxy[0].tolist(),  # [x1, y1, x2, y2]
+                }
+            )
+
+    print(f"[YOLO] {image_path} -> {len(detections)} detections")
+    if detections:
+        for d in detections:
+            print(
+                f"    - {d['class_name']} "
+                f"(raw='{d['raw_name']}', conf={d['confidence']:.3f})"
+            )
+    else:
+        print("    - No objects detected.")
+
+    return {"detections": detections}
+
+
+# =======================================================
+# 5. DRAW BOXES (텍스트 없이 박스만)
+# =======================================================
+
+
+def draw_boxes_only(image_path: str, detections: list) -> None:
+    """
+    YOLO detections 기준으로 이미지에 네모 박스만 그리기.
+    - 클래스명 / 신뢰도 텍스트는 아예 표시하지 않음.
+    """
+    if not detections:
+        # 감지된 게 없으면 그냥 원본 유지
+        print(f"[DRAW] No detections -> no boxes drawn for {image_path}")
+        return
+
+    img = cv2.imread(image_path)
+    if img is None:
+        print(f"[DRAW-ERROR] Cannot read image: {image_path}")
+        return
+
+    for d in detections:
+        x1, y1, x2, y2 = map(int, d["bbox"])
+        cv2.rectangle(img, (x1, y1), (x2, y2), BOX_COLOR, BOX_THICKNESS)
+
+    cv2.imwrite(image_path, img)
+    print(f"[DRAW] Boxes drawn (no labels) on {image_path}")
+
+
+# =======================================================
+# 6. SUMMARY FOR APP (scan16 방식 – '병 먼저, 그다음 정상')
+# =======================================================
+
+
+def get_diagnosis_summary(detections: list, pos: int, img_filename: str) -> dict:
+    """
+    Flutter 앱으로 보내는 최종 요약 한 건.
+
+    scan16에서 쓰던 로직 그대로:
+      - disease 클래스가 하나라도 있으면 → 그중 가장 conf 높은 병으로 판단
+      - disease가 전혀 없고 healthy만 있으면 → Healthy (가장 conf 높은 박스 기준)
+      - 아무 것도 없으면 → Healthy, score=0.0
+    """
+
+    # disease / healthy 분리
+    disease_dets = [d for d in detections if d["raw_name"] in DISEASE_RAW_SET]
+    healthy_dets = [d for d in detections if d["raw_name"] == "healthy"]
+
+    label = "Healthy"
+    score = 0.0
+
+    if disease_dets:
+        # 병이 하나라도 잡히면 → 그중 가장 confidence 높은 것
+        best_disease = max(disease_dets, key=lambda x: x["confidence"])
+        label = best_disease["class_name"]
+        score = round(best_disease["confidence"] * 100.0, 1)
+        print(
+            f"[SUMMARY] pos={pos} DISEASE => {label} "
+            f"(conf={best_disease['confidence']:.3f}, score={score}%)"
+        )
+    elif healthy_dets:
+        best_healthy = max(healthy_dets, key=lambda x: x["confidence"])
+        label = "Healthy"
+        score = round(best_healthy["confidence"] * 100.0, 1)
+        print(
+            f"[SUMMARY] pos={pos} HEALTHY => {label} "
+            f"(conf={best_healthy['confidence']:.3f}, score={score}%)"
+        )
+    else:
+        # 아무 것도 안 잡힌 경우
+        label = "Healthy"
+        score = 0.0
+        print(f"[SUMMARY] pos={pos} NO DETECTION => Healthy (0.0%)")
+
+    summary = {
+        "id": int(time.time() * 1000 + pos),
+        "imageUrl": f"http://{PI_AP_IP}:{WS_PORT}/images/{img_filename}",
+        "diseaseName": label,
+        "accuracy": score,
+        "solution": get_solution(label),
+        "position": pos,
+        "raw_detections": detections,
+    }
+
+    return summary
+
+
+# =======================================================
+# 7. ESP32 MOTOR CONTROL (절대 위치 이동 /move_to?pos=0~4)
+# =======================================================
+
+
+def esp_move_to(position: int) -> bool:
+    """
+    ESP32에 절대 위치 이동 명령.
+      - position: 0(원점), 1, 2, 3, 4
+    ESP 쪽에는 /move_to?pos=0~4 엔드포인트가 있어야 함.
+    """
+    url = f"{ESP_BASE_URL}/move_to?pos={position}"
+    try:
+        r = requests.get(url, timeout=20)
+        r.raise_for_status()
+        print(f"[ESP] move_to({position}) OK: {r.text}")
+        return True
+    except requests.exceptions.RequestException as e:
+        print(f"[ESP ERROR] move_to({position}) -> {e}")
+        return False
+
+
+# =======================================================
+# 8. FLASK SERVER
+# =======================================================
+
+app = Flask(__name__)
+
+
+@app.route("/images/<filename>")
+def serve_image(filename: str):
+    """
+    저장된 이미지를 그대로 서빙하는 엔드포인트
+    Flutter에서 imageUrl로 이 경로를 사용.
+    """
+    return send_from_directory(os.getcwd(), filename)
+
+
+@app.route("/scan", methods=["GET"])
+def scan_route():
+    """
+    /scan 호출 시:
+      1) pos=1~NUM_POSITIONS까지 반복
+         - ESP32 절대 위치 이동 (/move_to?pos=pos)
+         - 대기
+         - rpicam-still 촬영
+         - YOLO 분석
+         - 박스 그리기(텍스트 없이)
+         - 요약 결과 리스트에 추가
+      2) 마지막에 pos=0 호출로 원위치 복귀
+      3) JSON으로 전체 결과 반환
+    """
+    all_summaries = []
+
+    try:
+        for pos in range(1, NUM_POSITIONS + 1):
+            print(f"\n[SCAN] Position {pos}/{NUM_POSITIONS}")
+
+            # 1) 해당 위치로 이동
+            if not esp_move_to(pos):
+                raise ConnectionRefusedError(f"ESP32 {ESP_IP} unreachable")
+
+            time.sleep(STEP_DELAY_SEC)
+
+            # 2) 사진 촬영
+            img_filename = f"capture_pos{pos}.jpg"
+            img_path = os.path.join(os.getcwd(), img_filename)
+            capture_image(img_path)
+
+            # 3) YOLO 분석
+            yolo_result = run_yolo_detection(img_path)
+
+            # 4) 객체인식 박스(네모만) 그리기
+            draw_boxes_only(img_path, yolo_result["detections"])
+
+            # 5) 앱으로 보낼 요약 생성
+            summary = get_diagnosis_summary(
+                yolo_result["detections"],
+                pos,
+                img_filename,
+            )
+            all_summaries.append(summary)
+
+        # 전 구간 끝나면 원위치(0번) 복귀
+        esp_move_to(0)
+
+        print("\n[SCAN] Completed. Total positions:", len(all_summaries))
+        return jsonify(
+            {
+                "status": "success",
+                "message": "Scan completed.",
+                "results": all_summaries,
+            }
+        )
+
+    except Exception as e:
+        print("[ERROR] /scan:", e)
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/scan_position/<int:pos>", methods=["GET"])
+def scan_position_route(pos: int):
+    """
+    /scan_position/<pos> 호출 시:
+      - pos(1~4) 위치로 이동
+      - 촬영 + YOLO 분석 + 박스 그리기
+      - 요약 1개만 results 리스트에 담아서 반환
+      - 끝나면 pos=0(원점)으로 복귀
+    """
+    if pos < 1 or pos > NUM_POSITIONS:
+        return jsonify({"status": "error", "message": "Invalid position"}), 400
+
+    try:
+        print(f"\n[SCAN_POSITION] pos={pos}")
+
+        # 1) 해당 위치로 이동
+        if not esp_move_to(pos):
+            raise ConnectionRefusedError(f"ESP32 {ESP_IP} unreachable")
+
+        time.sleep(STEP_DELAY_SEC)
+
+        # 2) 촬영
+        img_filename = f"capture_pos{pos}.jpg"
+        img_path = os.path.join(os.getcwd(), img_filename)
+        capture_image(img_path)
+
+        # 3) 분석
+        yolo_result = run_yolo_detection(img_path)
+
+        # 4) 박스 그리기
+        draw_boxes_only(img_path, yolo_result["detections"])
+
+        # 5) 요약 하나만
+        summary = get_diagnosis_summary(
+            yolo_result["detections"],
+            pos,
+            img_filename,
+        )
+
+        # 6) 원점 복귀 (실패해도 결과는 반환)
+        esp_move_to(0)
+
+        return jsonify(
+            {
+                "status": "success",
+                "message": f"Scan completed at position {pos}.",
+                "results": [summary],
+            }
+        )
+
+    except Exception as e:
+        print("[ERROR] /scan_position:", e)
+        return jsonify({"status": "error", "message": str(e)}), 500
+
+
+@app.route("/health")
+def health():
+    return "OK"
+
+
+# =======================================================
+# 9. RUN SERVER
+# =======================================================
+
+if __name__ == "__main__":
+    print(f"[SERVER] Running at http://0.0.0.0:{WS_PORT}")
+    print("[INFO] Image files are served at /images/<filename> on the same server.")
+    app.run(host="0.0.0.0", port=WS_PORT)
